@@ -12,7 +12,7 @@ services:
 
     envVars:
       - key: PYTHON_VERSION
-        value: 3.11.9
+        value: 3.12.5
       - key: PIP_BUILD_ISOLATION
         value: "false"
       - key: GEMINI_API_KEY
