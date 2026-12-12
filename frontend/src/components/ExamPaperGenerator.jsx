@@ -107,14 +107,24 @@ const PaperVista = () => {
       return;
     }
 
+const escapeHtml = (value) =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
     const printWindow = window.open('', '_blank');
+    if (!printWindow) return;
+    printWindow.opener = null;
 
     const htmlContent = `
 <!DOCTYPE html>
 <html>
 <head>
   <meta charset="UTF-8">
-  <title>${formData.courseCode} Examination Paper</title>
+  <title>${escapeHtml(formData.courseCode)} Examination Paper</title>
   <style>
     @page { 
       size: A4; 
@@ -205,21 +215,21 @@ const PaperVista = () => {
       Roll No. __________________
     </div>
     
-    <div class="course-code">${formData.courseCode}</div>
+    <div class="course-code">${escapeHtml(formData.courseCode)}</div>
     <div class="course-details">
-      ${formData.department}
+      ${escapeHtml(formData.department)}
     </div>
     <div class="course-details">
-      ${formData.semester} Semester Examination, ${formData.examPeriod}
+      ${escapeHtml(formData.semester)} Semester Examination, ${escapeHtml(formData.examPeriod)}
     </div>
-    <div class="course-name">${formData.courseName}</div>
+    <div class="course-name">${escapeHtml(formData.courseName)}</div>
     <div class="course-details">Choice Based Credit System (CBCS)</div>
     
     <div class="time-marks">
-      <div>Time: ${examInfo.duration}</div>
+      <div>Time: ${escapeHtml(examInfo.duration)}</div>
       <div style="text-align: right;">
-        <div>Maximum Marks: ${getMaxMarks()}</div>
-        <div>Minimum Pass Marks: ${getMinMarks()}</div>
+        <div>Maximum Marks: ${escapeHtml(getMaxMarks())}</div>
+        <div>Minimum Pass Marks: ${escapeHtml(getMinMarks())}</div>
       </div>
     </div>
   </div>
@@ -232,16 +242,16 @@ const PaperVista = () => {
 
   ${questions.map(q => `
     <div class="question">
-      <strong>Q.${q.questionNumber}.</strong>
-      ${q.parts.map((part, idx) => `
+      <strong>Q.${escapeHtml(q.questionNumber)}.</strong>
+      ${(Array.isArray(q.parts) ? q.parts : []).map((part, idx) => `
         <div class="question-part">
-          <strong>${part.label})</strong> ${part.text}
-          <span class="marks">${part.marks < 10 ? '0' : ''}${part.marks}</span>
+          <strong>${escapeHtml(part.label)})</strong> ${escapeHtml(part.text)}
+          <span class="marks">${Number(part.marks) < 10 ? '0' : ''}${escapeHtml(part.marks)}</span>
           ${part.hasOR && idx === q.parts.length - 1 ? `
             <div class="or-divider">OR</div>
             <div style="margin-left: 0px;">
-              <strong>d)</strong> ${part.orText}
-              <span class="marks">${part.marks < 10 ? '0' : ''}${part.marks}</span>
+              <strong>d)</strong> ${escapeHtml(part.orText)}
+              <span class="marks">${Number(part.marks) < 10 ? '0' : ''}${escapeHtml(part.marks)}</span>
             </div>
           ` : ''}
         </div>

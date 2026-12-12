@@ -1,13 +1,13 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import google.generativeai as genai
 import json
 import os
 import asyncio
 import re
-from typing import List, Optional
+from typing import List, Optional, Literal
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
@@ -17,17 +17,16 @@ app = FastAPI(title="Exam Paper Generator API")
 
 # Configure CORS
 frontend_url = os.getenv("FRONTEND_URL", "https://paper-vista-five.vercel.app")
+allowed_origins = [frontend_url, "https://paper-vista-five.vercel.app"]
+if os.getenv("ENV", "development").lower() != "production":
+    allowed_origins.extend(["http://localhost:5173", "http://localhost:3000"])
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        frontend_url,
-        "https://paper-vista-five.vercel.app",
-        "http://localhost:5173",
-        "http://localhost:3000"
-    ],
+    allow_origins=list(dict.fromkeys(allowed_origins)),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # Configure Gemini API
@@ -62,9 +61,9 @@ def list_available_models():
 
 # Models
 class QuestionRequest(BaseModel):
-    courseName: str
-    examType: str
-    topicHeadings: str
+    courseName: str = Field(..., min_length=1, max_length=200)
+    examType: Literal["MST-1", "MST-2", "End-Sem"]
+    topicHeadings: str = Field(..., min_length=1, max_length=2000)
 
 class QuestionPart(BaseModel):
     label: str
@@ -211,12 +210,10 @@ async def root():
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint that also lists available models"""
-    available_models = list_available_models()
+    """Lightweight health check endpoint (does not trigger external API calls)."""
     return {
-        "status": "healthy", 
-        "api": "operational",
-        "available_models": available_models[:5] if available_models else []
+        "status": "healthy",
+        "api": "operational"
     }
 
 @app.post("/api/generate-questions")
@@ -415,7 +412,7 @@ Rules:
         else:
             raise HTTPException(
                 status_code=500,
-                detail=f"Failed to generate questions: {error_msg}"
+                detail="Failed to generate questions. Please try again later."
             )
 
 # Run the server
