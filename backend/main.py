@@ -1,12 +1,16 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, validator
+from collections import defaultdict
 import google.generativeai as genai
 import json
 import os
 import asyncio
 import re
+import secrets
+import time
 from typing import List, Optional, Literal
 from dotenv import load_dotenv
 
@@ -21,12 +25,61 @@ allowed_origins = [frontend_url, "https://paper-vista-five.vercel.app"]
 if os.getenv("ENV", "development").lower() != "production":
     allowed_origins.extend(["http://localhost:5173", "http://localhost:3000"])
 
+
+def _parse_positive_int(value: Optional[str], default: int) -> int:
+    try:
+        parsed = int(value) if value is not None else default
+        return parsed if parsed > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+RATE_LIMIT_RPM = _parse_positive_int(os.getenv("RATE_LIMIT_RPM"), 60)
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    print(f"Unhandled error on {request.url.path}: {type(exc).__name__}")
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
+@app.middleware("http")
+async def security_guard_middleware(request: Request, call_next):
+    required_token = (os.getenv("PAPERVISTA_API_TOKEN") or "").strip()
+    require_auth = os.getenv("REQUIRE_AUTH", "false").lower() == "true"
+    if request.url.path not in ("/", "/health") and request.method != "OPTIONS":
+        if required_token or require_auth:
+            api_key = (request.headers.get("X-API-Key") or "").strip()
+            auth_header = request.headers.get("Authorization") or ""
+            bearer = auth_header.split("Bearer ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+            if not required_token or not (
+                (api_key and secrets.compare_digest(api_key, required_token))
+                or (bearer and secrets.compare_digest(bearer, required_token))
+            ):
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    if len(_rate_buckets) > 1000:
+        stale = [ip for ip, ts in _rate_buckets.items() if not ts or (now - ts[-1]) >= 60.0]
+        for ip in stale:
+            _rate_buckets.pop(ip, None)
+    bucket = [ts for ts in _rate_buckets[client_ip] if now - ts < 60.0]
+    if len(bucket) >= RATE_LIMIT_RPM:
+        _rate_buckets[client_ip] = bucket
+        return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
+    bucket.append(now)
+    _rate_buckets[client_ip] = bucket
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(dict.fromkeys(allowed_origins)),
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
 # Configure Gemini API
@@ -45,36 +98,26 @@ MODEL_FALLBACK_LIST = [
 # Timeout for API calls (in seconds)
 GENERATION_TIMEOUT = 45
 
-# Function to list available models (for debugging)
-def list_available_models():
-    """List all available Gemini models"""
-    try:
-        models = genai.list_models()
-        print("\n📚 Available Gemini Models:")
-        for model in models:
-            if 'generateContent' in model.supported_generation_methods:
-                print(f"  ✅ {model.name}")
-        return [m.name.replace('models/', '') for m in models if 'generateContent' in m.supported_generation_methods]
-    except Exception as e:
-        print(f"❌ Could not list models: {e}")
-        return []
-
 # Models
 class QuestionRequest(BaseModel):
     courseName: str = Field(..., min_length=1, max_length=200)
     examType: Literal["MST-1", "MST-2", "End-Sem"]
     topicHeadings: str = Field(..., min_length=1, max_length=2000)
 
-class QuestionPart(BaseModel):
-    label: str
-    text: str
-    marks: int
-    hasOR: Optional[bool] = False
-    orText: Optional[str] = None
+    @validator("courseName")
+    def validate_course_name(cls, v):
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("courseName cannot be empty")
+        return cleaned
 
-class Question(BaseModel):
-    questionNumber: int
-    parts: List[QuestionPart]
+    @validator("topicHeadings")
+    def validate_topic_headings(cls, v):
+        cleaned = (v or "").strip()
+        topics = [t.strip() for t in cleaned.split(",") if t.strip()]
+        if not topics:
+            raise ValueError("topicHeadings must contain at least one non-empty topic")
+        return cleaned
 
 # Enhanced JSON cleaning function
 def clean_and_parse_json(response_text: str) -> dict:
@@ -129,7 +172,7 @@ def clean_and_parse_json(response_text: str) -> dict:
                 for match in matches:
                     try:
                         return json.loads(match)
-                    except:
+                    except json.JSONDecodeError:
                         continue
         except Exception as fallback_error:
             print(f"❌ Fallback parsing also failed: {str(fallback_error)}")
@@ -162,7 +205,8 @@ async def generate_with_fallback(prompt: str, generation_config: dict, model_nam
             )
             
             # Check if response has text
-            if not response.text or len(response.text.strip()) < 10:
+            resp_text = getattr(response, "text", None)
+            if not resp_text or len(resp_text.strip()) < 10:
                 raise ValueError("Model returned empty or invalid response")
             
             print(f"✅ Model {current_model} responded successfully")
@@ -233,8 +277,10 @@ async def generate_questions(request: QuestionRequest):
             marks_cd = 6
             duration = "3 Hours"
         
-        # Split topics into a list
-        topics = [t.strip() for t in request.topicHeadings.split(',')]
+        # Split topics into a list (non-empty)
+        topics = [t.strip() for t in request.topicHeadings.split(',') if t.strip()]
+        if not topics:
+            raise HTTPException(status_code=400, detail="At least one valid topic is required")
         
         print(f"⚙️ Config: {num_questions} questions, Topics: {len(topics)}")
         
@@ -387,6 +433,9 @@ Rules:
             "modelUsed": used_model
         }
         
+    except HTTPException:
+        raise
+
     except asyncio.TimeoutError:
         print("⏱️ Request timed out")
         raise HTTPException(
@@ -396,7 +445,7 @@ Rules:
         
     except Exception as e:
         error_msg = str(e)
-        print(f"🔥 INTERNAL ERROR: {error_msg}")
+        print(f"🔥 INTERNAL ERROR: {type(e).__name__}")
 
         # Check for quota/rate limit errors
         if "429" in error_msg or "quota" in error_msg.lower():
@@ -418,6 +467,6 @@ Rules:
 # Run the server
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.getenv("PORT", 8000))
+    port = _parse_positive_int(os.getenv("PORT"), 8000)
     print(f"🚀 Starting server on port {port}")
     uvicorn.run(app, host="0.0.0.0", port=port)
